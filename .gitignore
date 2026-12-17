@@ -1,0 +1,36 @@
+# Python 编译与测试缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE 与编辑器配置
+.vscode/
+.idea/
+
+# 本地运行产物、配置与个人启动/打包脚本
+logs/
+template/
+merge_reviews/
+setting.json
+pathmgr/
+dist/
+build/
+*.spec
+run.bat
+packup.bat
+
+# 本地开发记录与私有参数文档
+local_notes/
+history_*.md
+private_params.md
+
+# 常见临时与系统残留文件
+*.tmp
+*.bak
+*.log
+*.tpfmerge
+~$*
+.DS_Store
+Thumbs.db
