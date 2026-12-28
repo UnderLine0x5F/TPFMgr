@@ -99,6 +99,9 @@ class TaskWorkerThread(QThread):
                 InFunctionType=self._FunctionType,
                 InLogRows=ResultRows,
                 InOptLogsDir=LogsDir,
+                InOptStyleConfig=(
+                    self._Settings.BuildExcelStyleConfig() if self._Settings is not None else None
+                ),
             )
             self._OnLog(
                 LogRecordEntry(

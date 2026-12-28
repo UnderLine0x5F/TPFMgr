@@ -5,13 +5,21 @@ from datetime import datetime
 import os
 import threading
 import time
-from typing import List
+from typing import List, Optional, Set
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from src.Core.Constants import ELogLevel, ETaskStatus
-from src.Core.Models import LogRecordEntry, TaskItem, TaskProgressSnapshot
+from src.Core.Constants import EConflictPolicy, EFunctionType, ELogLevel, ETaskStatus
+from src.Core.Models import (
+    ExcelStyleConfig,
+    ExecutionLogRow,
+    LogRecordEntry,
+    TaskItem,
+    TaskProgressSnapshot,
+)
 from src.Core.TableMergeModels import TableMergeConfig, TableMergeProject, TableSheetSnapshot
+from src.Services.ExcelService import ExcelService
+from src.Services.TableMergeEngine import TableMergeEngine
 from src.Services.TableMergeSnapshotService import TableMergeSnapshotService
 from src.Services.TableRecognizer import TableRecognizer
 
@@ -159,3 +167,77 @@ class TableRecognizeWorkerThread(QThread):
             ErrMsg: str = f"保存 .tpfmerge 快照失败：{Err}"
             self._EmitLog(ELogLevel.Error, ErrMsg)
             self.RecognitionFinished.emit(None, ErrMsg, self._CancelEvent.is_set())
+
+
+class TableMergeExecuteWorkerThread(QThread):
+    """在后台线程中执行审批通过工作表的合并、日志导出与快照保存，支持随时中断且不阻塞审批窗口。"""
+
+    ProgressUpdated = pyqtSignal(object)  # TaskProgressSnapshot
+    # (ResultRows, ExportedLogPath, ErrorMsg, bWasCancelled)
+    MergeFinished = pyqtSignal(list, str, str, bool)
+
+    def __init__(
+        self,
+        InProject: TableMergeProject,
+        InSelectedRecordIds: Set[str],
+        InConflictPolicy: EConflictPolicy,
+        InbDryRun: bool,
+        InLogsDir: str,
+        InbShowLongPathPrefixInLog: bool = False,
+        InOptExcelStyleConfig: Optional[ExcelStyleConfig] = None,
+    ) -> None:
+        super().__init__()
+        self._Project: TableMergeProject = InProject
+        self._SelectedRecordIds: Set[str] = set(InSelectedRecordIds)
+        self._ConflictPolicy: EConflictPolicy = InConflictPolicy
+        self._bDryRun: bool = InbDryRun
+        self._LogsDir: str = InLogsDir
+        self._bShowLongPathPrefixInLog: bool = InbShowLongPathPrefixInLog
+        self._ExcelStyleConfig: Optional[ExcelStyleConfig] = InOptExcelStyleConfig
+        self._CancelEvent: threading.Event = threading.Event()
+
+    def RequestStop(self) -> None:
+        """置位持久化取消事件，通知合并引擎尽快安全中断并清理临时文件。"""
+        self._CancelEvent.set()
+
+    def run(self) -> None:
+        """
+        Description:
+            在独立工作线程内依次调用 TableMergeEngine.ExecuteMergeForApproved、导出 .xlsx
+            执行日志并原子回写 .tpfmerge 快照，结束后通过 MergeFinished 信号交回主线程渲染汇总。
+        Arguments: None
+        Return: None
+        Environment:
+            在 QThread 工作线程运行；期间主界面应锁定编辑与重复提交按钮。
+        """
+        Engine: TableMergeEngine = TableMergeEngine(
+            InOptProgressCallback=self.ProgressUpdated.emit,
+            InOptShowLongPathPrefixInLog=self._bShowLongPathPrefixInLog,
+        )
+        ResultRows: List[ExecutionLogRow] = Engine.ExecuteMergeForApproved(
+            InOutProject=self._Project,
+            InSelectedRecordIds=self._SelectedRecordIds,
+            InConflictPolicy=self._ConflictPolicy,
+            InbDryRun=self._bDryRun,
+            InCancelEvent=self._CancelEvent,
+        )
+
+        ExportedLogPath: str = ""
+        ErrMsg: str = ""
+        try:
+            ExportedLogPath = ExcelService.ExportExecutionLogs(
+                InFunctionType=EFunctionType.TableMerge,
+                InLogRows=ResultRows,
+                InOptLogsDir=self._LogsDir,
+                InOptStyleConfig=self._ExcelStyleConfig,
+            )
+        except Exception as Err:
+            ErrMsg = f"导出合并日志失败：{Err}"
+
+        try:
+            TableMergeSnapshotService.SaveSnapshot(self._Project)
+        except Exception as Err:
+            SnapErr: str = f"同步保存快照失败：{Err}"
+            ErrMsg = f"{ErrMsg}；{SnapErr}" if ErrMsg else SnapErr
+
+        self.MergeFinished.emit(ResultRows, ExportedLogPath, ErrMsg, self._CancelEvent.is_set())

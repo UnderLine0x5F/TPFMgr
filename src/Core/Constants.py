@@ -89,6 +89,7 @@ kSupportedArchiveSuffixes: Tuple[str, ...] = (
     ".tar",
     ".zip",
     ".7z",
+    ".rar",
 )
 
 # 各功能对应的 Excel 模板标准表头定义

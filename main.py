@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QApplication
 
 from src.Core.Constants import kAppName
 from src.Ui.MainWindow import MainWindow
+from src.Ui.NoWheelWidgets import GlobalNoWheelSpinFilter
 
 
 def Main() -> int:
@@ -25,6 +26,8 @@ def Main() -> int:
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     App: QApplication = QApplication(sys.argv)
     App.setApplicationName(kAppName)
+    NoWheelFilter: GlobalNoWheelSpinFilter = GlobalNoWheelSpinFilter(App)
+    App.installEventFilter(NoWheelFilter)
 
     # 启动主界面并阻塞等待事件循环结束
     Window: MainWindow = MainWindow()

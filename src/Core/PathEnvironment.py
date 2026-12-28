@@ -28,16 +28,12 @@ class PathEnvironment:
 
     @staticmethod
     def GetTemplateDir(InOptBaseDir: str = "") -> str:
-        """获取默认模板目录路径，若目录不存在则自动创建。"""
+        """纯路径计算默认模板目录路径（不执行物理磁盘创建，由 Services 层负责建目录）。"""
         BaseDir: str = InOptBaseDir if InOptBaseDir else PathEnvironment.GetAppBaseDir()
-        TemplateDir: str = os.path.join(BaseDir, kTemplateDirName)
-        os.makedirs(TemplateDir, exist_ok=True)
-        return TemplateDir
+        return os.path.join(BaseDir, kTemplateDirName)
 
     @staticmethod
     def GetLogsDir(InOptBaseDir: str = "") -> str:
-        """获取默认日志目录路径，若目录不存在则自动创建。"""
+        """纯路径计算默认日志目录路径（不执行物理磁盘创建，由 Services 层负责建目录）。"""
         BaseDir: str = InOptBaseDir if InOptBaseDir else PathEnvironment.GetAppBaseDir()
-        LogsDir: str = os.path.join(BaseDir, kLogsDirName)
-        os.makedirs(LogsDir, exist_ok=True)
-        return LogsDir
+        return os.path.join(BaseDir, kLogsDirName)

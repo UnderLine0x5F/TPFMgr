@@ -3,11 +3,10 @@
 
 from datetime import datetime
 import os
-import threading
 from typing import Dict, List, Optional, Set, Tuple
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QDragEnterEvent, QDropEvent, QKeySequence
+from PyQt5.QtGui import QBrush, QColor, QDragEnterEvent, QDropEvent, QKeySequence, QShowEvent
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -31,17 +30,16 @@ from PyQt5.QtWidgets import (
 
 from src.Core.Constants import (
     EConflictPolicy,
-    EFunctionType,
     ETableReviewStatus,
     ETaskStatus,
     kMergeSnapshotSuffix,
 )
-from src.Core.Models import ExecutionLogRow
+from src.Core.Models import ExecutionLogRow, TaskProgressSnapshot
 from src.Core.TableMergeModels import TableMergeProject, TableSheetSnapshot
-from src.Services.ExcelService import ExcelService
 from src.Services.SettingsService import AppSettings
-from src.Services.TableMergeEngine import TableMergeEngine
 from src.Services.TableMergeSnapshotService import TableMergeSnapshotService
+from src.Services.WinAdminDropService import WinAdminDropService
+from src.Ui.NoWheelWidgets import NoWheelSpinBox
 from src.Ui.SolarizedTheme import (
     BuildSolarizedLightQss,
     kSolarizedBase01,
@@ -49,6 +47,7 @@ from src.Ui.SolarizedTheme import (
     kSolarizedOrange,
     kStatusWarnBg,
 )
+from src.Ui.TableMergeWorker import TableMergeExecuteWorkerThread
 
 
 kHeaderHighlightBg: str = "#d7ecfa"
@@ -73,6 +72,8 @@ class TableMergeReviewDialog(QDialog):
         self._bDirty: bool = False
         self._SelectedRecordId: Optional[str] = None
         self._bSuppressPreviewSpin: bool = False
+        self._MergeWorker: Optional[TableMergeExecuteWorkerThread] = None
+        self._bAdminDropInitialized: bool = False
 
         self._TabTables: Dict[ETableReviewStatus, QTableWidget] = {}
         self._TabRowRecordIds: Dict[ETableReviewStatus, List[str]] = {
@@ -108,7 +109,7 @@ class TableMergeReviewDialog(QDialog):
         self._AutoSaveCheck: QCheckBox = QCheckBox("自动保存", TopBar)
         self._AutoSaveCheck.setChecked(self._Settings.bAutoSaveReviewSnapshot)
         self._AutoSaveCheck.stateChanged.connect(self._ApplyAutoSaveConfig)
-        self._AutoSaveMinSpin: QSpinBox = QSpinBox(TopBar)
+        self._AutoSaveMinSpin: QSpinBox = NoWheelSpinBox(TopBar)
         self._AutoSaveMinSpin.setRange(1, 60)
         self._AutoSaveMinSpin.setValue(self._Settings.AutoSaveReviewIntervalMin)
         self._AutoSaveMinSpin.setSuffix(" 分钟")
@@ -218,10 +219,16 @@ class TableMergeReviewDialog(QDialog):
             self._MergeDryRunCheck: QCheckBox = QCheckBox("仅预览(DryRun)", Page)
             ActionBar.addWidget(self._MergeDryRunCheck)
 
-            ExecuteBtn: QPushButton = QPushButton("执行合并", Page)
-            ExecuteBtn.setObjectName("PrimaryButton")
-            ExecuteBtn.clicked.connect(self._OnExecuteMergeClicked)
-            ActionBar.addWidget(ExecuteBtn)
+            self._ExecuteMergeBtn: QPushButton = QPushButton("执行合并", Page)
+            self._ExecuteMergeBtn.setObjectName("PrimaryButton")
+            self._ExecuteMergeBtn.clicked.connect(self._OnExecuteMergeClicked)
+            ActionBar.addWidget(self._ExecuteMergeBtn)
+
+            self._StopMergeBtn: QPushButton = QPushButton("停止合并", Page)
+            self._StopMergeBtn.setObjectName("DangerButton")
+            self._StopMergeBtn.setEnabled(False)
+            self._StopMergeBtn.clicked.connect(self._OnStopMergeClicked)
+            ActionBar.addWidget(self._StopMergeBtn)
 
         elif InStatus == ETableReviewStatus.Executed:
             RevokeToApprovedBtn: QPushButton = QPushButton("← 撤回至已审批（可重新导出）", Page)
@@ -301,7 +308,7 @@ class TableMergeReviewDialog(QDialog):
         self._HeaderDownBtn.setObjectName("CompactToolButton")
         self._HeaderDownBtn.setFixedWidth(32)
         self._HeaderDownBtn.clicked.connect(lambda: self._AdjustActivePointer("header", 1))
-        self._HeaderRowSpin: QSpinBox = QSpinBox(Container)
+        self._HeaderRowSpin: QSpinBox = NoWheelSpinBox(Container)
         self._HeaderRowSpin.setFixedWidth(72)
         self._HeaderRowSpin.setPrefix("L")
         self._HeaderRowSpin.valueChanged.connect(lambda InV: self._SetActivePointerDirect("header", InV))
@@ -327,7 +334,7 @@ class TableMergeReviewDialog(QDialog):
         self._FooterDownBtn.setObjectName("CompactToolButton")
         self._FooterDownBtn.setFixedWidth(32)
         self._FooterDownBtn.clicked.connect(lambda: self._AdjustActivePointer("footer", 1))
-        self._FooterRowSpin: QSpinBox = QSpinBox(Container)
+        self._FooterRowSpin: QSpinBox = NoWheelSpinBox(Container)
         self._FooterRowSpin.setFixedWidth(72)
         self._FooterRowSpin.setPrefix("L")
         self._FooterRowSpin.valueChanged.connect(lambda InV: self._SetActivePointerDirect("footer", InV))
@@ -431,7 +438,39 @@ class TableMergeReviewDialog(QDialog):
         self._StatusHintLabel.setText(f"已切换审批快照：{os.path.basename(InNewProject.SnapshotPath)}")
         return True
 
+    def showEvent(self, InEvent: QShowEvent) -> None:
+        super().showEvent(InEvent)
+        if not self._bAdminDropInitialized and WinAdminDropService.IsRunningAsAdmin():
+            self._bAdminDropInitialized = True
+            WinAdminDropService.EnableAdminFileDropForHwnd(int(self.winId()))
+
+    def nativeEvent(self, InEventType: bytes, InMessage: object):  # type: ignore[override]
+        DroppedPaths: List[str] = WinAdminDropService.TryExtractDroppedFilesFromNativeMessage(
+            InEventType, InMessage
+        )
+        if DroppedPaths:
+            self._HandleDroppedSnapshotPaths(DroppedPaths)
+            return True, 0
+        return super().nativeEvent(InEventType, InMessage)
+
+    def _HandleDroppedSnapshotPaths(self, InPaths: List[str]) -> bool:
+        if self._MergeWorker is not None and self._MergeWorker.isRunning():
+            self._StatusHintLabel.setText("合并执行中，暂不允许切换审批快照。")
+            return False
+        SnapPaths = [P for P in InPaths if P.lower().endswith(kMergeSnapshotSuffix)]
+        if not SnapPaths:
+            return False
+        try:
+            NewProject: TableMergeProject = TableMergeSnapshotService.LoadSnapshot(SnapPaths[0])
+            self.SwitchProject(NewProject)
+        except Exception as Err:
+            self._StatusHintLabel.setText(f"加载新快照失败：{Err}")
+        return True
+
     def dragEnterEvent(self, InEvent: QDragEnterEvent) -> None:
+        if self._MergeWorker is not None and self._MergeWorker.isRunning():
+            InEvent.ignore()
+            return
         if InEvent.mimeData().hasUrls():
             Urls = [U.toLocalFile() for U in InEvent.mimeData().urls() if U.isLocalFile()]
             if any(P.lower().endswith(kMergeSnapshotSuffix) for P in Urls):
@@ -441,13 +480,7 @@ class TableMergeReviewDialog(QDialog):
 
     def dropEvent(self, InEvent: QDropEvent) -> None:
         Urls = [U.toLocalFile() for U in InEvent.mimeData().urls() if U.isLocalFile()]
-        SnapPaths = [P for P in Urls if P.lower().endswith(kMergeSnapshotSuffix)]
-        if SnapPaths:
-            try:
-                NewProject: TableMergeProject = TableMergeSnapshotService.LoadSnapshot(SnapPaths[0])
-                self.SwitchProject(NewProject)
-            except Exception as Err:
-                self._StatusHintLabel.setText(f"加载新快照失败：{Err}")
+        if self._HandleDroppedSnapshotPaths(Urls):
             InEvent.acceptProposedAction()
             return
         InEvent.ignore()
@@ -796,7 +829,16 @@ class TableMergeReviewDialog(QDialog):
             self._RefreshAllTabs()
             self._StatusHintLabel.setText("已重做操作 (Ctrl+Y)")
 
+    def _SetMergeRunningState(self, InbRunning: bool) -> None:
+        self._ExecuteMergeBtn.setEnabled(not InbRunning)
+        self._StopMergeBtn.setEnabled(InbRunning)
+        self._MergeConflictCombo.setEnabled(not InbRunning)
+        self._MergeDryRunCheck.setEnabled(not InbRunning)
+
     def _OnExecuteMergeClicked(self) -> None:
+        if self._MergeWorker is not None and self._MergeWorker.isRunning():
+            return
+
         CheckedIds: List[str] = self._GetCheckedRecordIds(ETableReviewStatus.Approved)
         if not CheckedIds:
             QMessageBox.information(self, "提示", "请先在“已审批”标签页中勾选要执行合并的工作表。")
@@ -828,41 +870,66 @@ class TableMergeReviewDialog(QDialog):
         Policy: EConflictPolicy = self._MergeConflictCombo.currentData()
         bDryRun: bool = self._MergeDryRunCheck.isChecked()
         self._Project.Config.ConflictPolicy = Policy.value
-
-        Engine: TableMergeEngine = TableMergeEngine(
-            InOptShowLongPathPrefixInLog=self._Settings.bShowLongPathPrefixInLog
-        )
         self._Project.PushUndoSnapshot()
-        ResultRows: List[ExecutionLogRow] = Engine.ExecuteMergeForApproved(
-            InOutProject=self._Project,
+
+        self._SetMergeRunningState(True)
+        self._StatusHintLabel.setText(f"正在后台合并 {len(SelectedSet)} 张工作表...")
+
+        Worker: TableMergeExecuteWorkerThread = TableMergeExecuteWorkerThread(
+            InProject=self._Project,
             InSelectedRecordIds=SelectedSet,
             InConflictPolicy=Policy,
             InbDryRun=bDryRun,
-            InCancelEvent=threading.Event(),
+            InLogsDir=self._Settings.LogsDir,
+            InbShowLongPathPrefixInLog=self._Settings.bShowLongPathPrefixInLog,
+            InOptExcelStyleConfig=self._Settings.BuildExcelStyleConfig(),
+        )
+        Worker.ProgressUpdated.connect(self._OnMergeWorkerProgress)
+        Worker.MergeFinished.connect(self._OnMergeWorkerFinished)
+        self._MergeWorker = Worker
+        Worker.start()
+
+    def _OnStopMergeClicked(self) -> None:
+        if self._MergeWorker is not None and self._MergeWorker.isRunning():
+            self._StopMergeBtn.setEnabled(False)
+            self._StatusHintLabel.setText("正在请求停止表格合并...")
+            self._MergeWorker.RequestStop()
+
+    def _OnMergeWorkerProgress(self, InSnapshot: TaskProgressSnapshot) -> None:
+        self._StatusHintLabel.setText(
+            f"正在合并 [{InSnapshot.CurrentTaskIndex}/{InSnapshot.TotalTaskCount}] "
+            f"({InSnapshot.OverallPercent}%)：{InSnapshot.CurrentItemLabel}"
         )
 
-        # 导出 .xlsx 执行日志并原子更新 .tpfmerge 快照
-        ExportedLogPath: str = ""
-        try:
-            ExportedLogPath = ExcelService.ExportExecutionLogs(
-                InFunctionType=EFunctionType.TableMerge,
-                InLogRows=ResultRows,
-                InOptLogsDir=self._Settings.LogsDir,
-            )
-            self.MergeLogExported.emit(ExportedLogPath)
-        except Exception as Err:
-            self._StatusHintLabel.setText(f"导出合并日志失败：{Err}")
+    def _OnMergeWorkerFinished(
+        self,
+        InResultRows: List[ExecutionLogRow],
+        InExportedLogPath: str,
+        InErrMsg: str,
+        InbWasCancelled: bool,
+    ) -> None:
+        self._SetMergeRunningState(False)
+        self._MergeWorker = None
+        if InExportedLogPath:
+            self.MergeLogExported.emit(InExportedLogPath)
 
-        self._bDirty = True
-        self._SaveProjectNow("合并完成并已同步更新快照")
+        self._bDirty = False
         self._RefreshAllTabs()
 
-        # 汇总弹窗
-        TotalCnt: int = len(ResultRows)
-        PureOk: int = sum(1 for R in ResultRows if R.Status in (ETaskStatus.Success.value, ETaskStatus.DryRun.value))
-        RenamedOk: int = sum(1 for R in ResultRows if R.Status == ETaskStatus.SuccessRenamed.value)
-        FailedCnt: int = sum(1 for R in ResultRows if R.Status in (ETaskStatus.Failed.value, ETaskStatus.Invalid.value))
-        SkippedCnt: int = sum(1 for R in ResultRows if R.Status == ETaskStatus.Skipped.value)
+        TimeStr: str = datetime.now().strftime("%H:%M:%S")
+        if InErrMsg:
+            self._StatusHintLabel.setText(f"[{TimeStr}] 合并结束，附加提示：{InErrMsg}")
+        elif InbWasCancelled:
+            self._StatusHintLabel.setText(f"[{TimeStr}] 表格合并已停止并同步保存快照")
+        else:
+            self._StatusHintLabel.setText(f"[{TimeStr}] 合并完成并已同步更新快照")
+
+        TotalCnt: int = len(InResultRows)
+        PureOk: int = sum(1 for R in InResultRows if R.Status in (ETaskStatus.Success.value, ETaskStatus.DryRun.value))
+        RenamedOk: int = sum(1 for R in InResultRows if R.Status == ETaskStatus.SuccessRenamed.value)
+        FailedCnt: int = sum(1 for R in InResultRows if R.Status in (ETaskStatus.Failed.value, ETaskStatus.Invalid.value))
+        SkippedCnt: int = sum(1 for R in InResultRows if R.Status == ETaskStatus.Skipped.value)
+        CancelledCnt: int = sum(1 for R in InResultRows if R.Status == ETaskStatus.Cancelled.value)
 
         SummaryLines: List[str] = [
             f"本次共处理：{TotalCnt} 张工作表",
@@ -871,12 +938,19 @@ class TableMergeReviewDialog(QDialog):
         ]
         if SkippedCnt:
             SummaryLines.append(f"跳过：{SkippedCnt} 张")
-        if ExportedLogPath:
-            SummaryLines.append(f"\n日志已保存至：\n{ExportedLogPath}")
-        QMessageBox.information(self, "表格合并执行完成", "\n".join(SummaryLines))
+        if CancelledCnt:
+            SummaryLines.append(f"已取消：{CancelledCnt} 张")
+        if InExportedLogPath:
+            SummaryLines.append(f"\n日志已保存至：\n{InExportedLogPath}")
+        TitleText: str = "表格合并已停止" if InbWasCancelled else "表格合并执行完成"
+        QMessageBox.information(self, TitleText, "\n".join(SummaryLines))
 
     def closeEvent(self, InEvent) -> None:
         self._AutoSaveTimer.stop()
+        if self._MergeWorker is not None and self._MergeWorker.isRunning():
+            self._MergeWorker.RequestStop()
+            self._MergeWorker.wait(3000)
+            self._MergeWorker = None
         if self._bDirty:
             self._SaveProjectNow("关闭前已自动保存快照")
         InEvent.accept()

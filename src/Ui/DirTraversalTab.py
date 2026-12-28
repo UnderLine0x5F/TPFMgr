@@ -26,8 +26,11 @@ from PyQt5.QtWidgets import (
 )
 
 from src.Core.ClipboardFormatter import ClipboardFormatter
-from src.Core.FsScanner import FsItemNode, FsScanner
+from src.Core.FsTreeModel import FsItemNode, FsTreeOperations
 from src.Core.PathEnvironment import PathEnvironment
+from src.Services.FileSystemScanService import FileSystemScanService
+from src.Services.SettingsService import kDefaultDirSizeRefreshMs, kDefaultDirStructRefreshMs
+from src.Ui.DirTraversalWorker import DirAutoRefreshThread, DirScanWorkerThread
 from src.Ui.DragDropPathEdit import DragDropPathEdit
 
 
@@ -38,21 +41,34 @@ kCompactTableRowHeightPx: int = 22  # 目录遍历表格紧凑行高（像素）
 class DirTraversalTab(QWidget):
     """目录遍历功能面板：支持路径拖拽、按需浅/深扫描、多维统计、双向排序与多风格剪贴板复制。"""
 
-    def __init__(self, InOptParent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        InOptParent: Optional[QWidget] = None,
+        InOptStructRefreshMs: int = kDefaultDirStructRefreshMs,
+        InOptSizeRefreshMs: int = kDefaultDirSizeRefreshMs,
+    ) -> None:
         super().__init__(InOptParent)
-        self._Scanner: FsScanner = FsScanner()
+        self._Scanner: FileSystemScanService = FileSystemScanService()
         self._CurrentRootNode: Optional[FsItemNode] = None
         self._CurrentFlattenedRows: List[Dict[str, Any]] = []
         self._CalculatedMaxDepth: int = 0
         self._bIsCurrentTreeDeepScanned: bool = False
         self._bIsUpdatingSortFromHeader: bool = False
+        self._bTabActive: bool = True
+        self._StructRefreshMs: int = InOptStructRefreshMs
+        self._SizeRefreshMs: int = InOptSizeRefreshMs
+
+        self._ScanRequestSeq: int = 0
+        self._ActiveScanWorker: Optional[DirScanWorkerThread] = None
+        self._AutoRefreshThread: Optional[DirAutoRefreshThread] = None
 
         self.setAcceptDrops(True)
         self._BuildUi()
         self._ConnectEvents()
 
-        # 初始自动浅扫描默认目录
+        # 初始异步浅扫描默认目录，并按默认勾选态启动即时刷新线程
         self.PerformScan(InOptForceRescan=False, InOptPathSwitched=True)
+        self._SyncAutoRefreshThreadLifecycle()
 
     def _BuildUi(self) -> None:
         MainLayout: QVBoxLayout = QVBoxLayout(self)
@@ -242,12 +258,26 @@ class DirTraversalTab(QWidget):
         self._RefreshBtn.clicked.connect(
             lambda: self.PerformScan(InOptForceRescan=True, InOptPathSwitched=False)
         )
+        self._AutoRefreshCheck.stateChanged.connect(self._OnAutoRefreshToggled)
         self._TableWidget.horizontalHeader().sectionClicked.connect(self._OnHeaderSectionClicked)
 
         self._CopyTabBtn.clicked.connect(lambda: self.ExecuteCopy("TAB制表符"))
         self._CopyTextTabBtn.clicked.connect(lambda: self.ExecuteCopy("文本制表符"))
         self._CopySameLevelBtn.clicked.connect(lambda: self.ExecuteCopy("同级"))
         self._CopyVisualBtn.clicked.connect(lambda: self.ExecuteCopy("可视"))
+
+    def ApplyDroppedLocalPaths(self, InPaths: List[str]) -> bool:
+        """接收已解析的本地路径列表（兼容管理员权限 WM_DROPFILES 通道），切换工作路径并触发扫描。"""
+        if not InPaths:
+            return False
+        LocalPath: str = InPaths[0]
+        if not LocalPath:
+            return False
+        ResolvedDir: str = os.path.dirname(LocalPath) if os.path.isfile(LocalPath) else LocalPath
+        NormDir: str = os.path.normpath(ResolvedDir)
+        self._WorkPathEdit.setText(NormDir)
+        self._OnWorkPathChanged(NormDir)
+        return True
 
     def ApplyDroppedUrls(self, InMimeData: Any) -> bool:
         """
@@ -269,11 +299,7 @@ class DirTraversalTab(QWidget):
         LocalPath: str = Urls[0].toLocalFile()
         if not LocalPath:
             return False
-        ResolvedDir: str = os.path.dirname(LocalPath) if os.path.isfile(LocalPath) else LocalPath
-        NormDir: str = os.path.normpath(ResolvedDir)
-        self._WorkPathEdit.setText(NormDir)
-        self._OnWorkPathChanged(NormDir)
-        return True
+        return self.ApplyDroppedLocalPaths([LocalPath])
 
     def dragEnterEvent(self, InEvent: QDragEnterEvent) -> None:
         if InEvent.mimeData().hasUrls():
@@ -301,6 +327,7 @@ class DirTraversalTab(QWidget):
         return super().eventFilter(InWatched, InEvent)
 
     def _OnWorkPathChanged(self, InNewPath: str) -> None:
+        self._SyncAutoRefreshParams()
         if self._AutoRefreshCheck.isChecked():
             self.PerformScan(InOptForceRescan=False, InOptPathSwitched=True)
 
@@ -310,10 +337,12 @@ class DirTraversalTab(QWidget):
         if SelectedDir:
             NormPath: str = os.path.normpath(SelectedDir)
             self._WorkPathEdit.setText(NormPath)
+            self._SyncAutoRefreshParams()
             if self._AutoRefreshCheck.isChecked():
                 self.PerformScan(InOptForceRescan=False, InOptPathSwitched=True)
 
     def _OnFilterOptionChanged(self) -> None:
+        self._SyncAutoRefreshParams()
         bNeedFileSize: bool = self._FileSizeCombo.currentText() != "不统计"
         bNeedDeepMetrics: bool = bNeedFileSize or (self._FileCountCombo.currentText() != "不统计")
         bMissingSizeInCache: bool = bNeedFileSize and (not self._Scanner.bCachedHasFileSize)
@@ -372,8 +401,9 @@ class DirTraversalTab(QWidget):
                 InOptForceRescan=False,
                 InOptPathSwitched=False,
                 InOptForceDeep=True,
-                InOptSkipTableUpdate=True,
+                InOptSetDepthToMax=True,
             )
+            return
         self._DepthEdit.setText(str(self._CalculatedMaxDepth))
         if self._AutoRefreshCheck.isChecked():
             self.UpdateTableView()
@@ -400,28 +430,37 @@ class DirTraversalTab(QWidget):
         except ValueError:
             return self._CalculatedMaxDepth
 
-    def PerformScan(
+    def SetTabActive(self, InbActive: bool) -> None:
+        """由主窗口在切换标签页时调用：离开目录遍历页时挂起即时刷新线程，切回时唤醒恢复。"""
+        self._bTabActive = InbActive
+        if self._AutoRefreshThread is not None:
+            self._AutoRefreshThread.SetTabActive(InbActive)
+
+    def UpdateRefreshIntervals(self, InStructIntervalMs: int, InSizeIntervalMs: int) -> None:
+        """热更新文件结构重遍历间隔与文件大小重统计间隔（单位 ms）。"""
+        self._StructRefreshMs = InStructIntervalMs
+        self._SizeRefreshMs = InSizeIntervalMs
+        self._SyncAutoRefreshParams()
+
+    def ShutdownThreads(self) -> None:
+        """窗口关闭前安全终止按需扫描线程与即时刷新线程并释放资源。"""
+        if self._AutoRefreshThread is not None:
+            self._AutoRefreshThread.StopAndRelease()
+            self._AutoRefreshThread.wait(2500)
+            self._AutoRefreshThread = None
+        if self._ActiveScanWorker is not None:
+            self._ActiveScanWorker.RequestCancel()
+            self._ActiveScanWorker.wait(2500)
+            self._ActiveScanWorker = None
+
+    def _OnAutoRefreshToggled(self) -> None:
+        self._SyncAutoRefreshThreadLifecycle()
+
+    def _ComputeEffectiveScanFlags(
         self,
-        InOptForceRescan: bool = False,
         InOptPathSwitched: bool = False,
         InOptForceDeep: bool = False,
-        InOptSkipTableUpdate: bool = False,
-    ) -> None:
-        """
-        Description:
-            调度 FsScanner 执行目录扫描并维护当前内存树与最大深度缓存。切换新路径且未启用
-            文件大小/文件数等深层统计时默认只做第 0 层浅扫描，防止误选大目录卡死界面。
-        Arguments:
-            InOptForceRescan - Optionally supplies: bool，是否跳过缓存强制重扫磁盘。
-            InOptPathSwitched - Optionally supplies: bool，是否由切换工作路径触发（影响浅扫与深度重置）。
-            InOptForceDeep - Optionally supplies: bool，是否强制执行深度扫描（如点击 '>' 或 'MAX'）。
-            InOptSkipTableUpdate - Optionally supplies: bool，扫描完成后是否暂缓表格重绘。
-        Return: None
-        Environment:
-            必须在主界面线程调用；非法路径时在表格与状态栏非阻塞提示，不弹窗。
-        """
-        # 判定本次扫描是否需要深入子目录及采集文件大小
-        TargetDir: str = self._WorkPathEdit.text().strip()
+    ) -> Tuple[bool, bool]:
         bNeedFileSize: bool = self._FileSizeCombo.currentText() != "不统计"
         bNeedDeepMetrics: bool = bNeedFileSize or (self._FileCountCombo.currentText() != "不统计")
         bDeepScan: bool = (
@@ -429,16 +468,166 @@ class DirTraversalTab(QWidget):
             or bNeedDeepMetrics
             or (not InOptPathSwitched and self._GetCurrentDepthValue() > 0)
         )
+        return bDeepScan, bNeedFileSize
 
-        bSuccess, RootNode, ErrMsg = self._Scanner.ScanDirectory(
+    def _SyncAutoRefreshThreadLifecycle(self) -> None:
+        """勾选“即时刷新”时启动专属刷新线程；取消勾选时立即停止并销毁线程释放资源。"""
+        bEnabled: bool = self._AutoRefreshCheck.isChecked()
+        if bEnabled:
+            if self._AutoRefreshThread is None:
+                TargetDir: str = self._WorkPathEdit.text().strip()
+                bDeepScan, bNeedFileSize = self._ComputeEffectiveScanFlags()
+                Thread = DirAutoRefreshThread(
+                    InTargetDir=TargetDir,
+                    InbDeepScan=bDeepScan,
+                    InbNeedFileSize=bNeedFileSize,
+                    InStructIntervalMs=self._StructRefreshMs,
+                    InSizeIntervalMs=self._SizeRefreshMs,
+                    InbTabActive=self._bTabActive,
+                )
+                Thread.AutoRefreshReady.connect(self._OnAutoRefreshReady)
+                self._AutoRefreshThread = Thread
+                Thread.start()
+            else:
+                self._SyncAutoRefreshParams()
+        else:
+            if self._AutoRefreshThread is not None:
+                OldThread = self._AutoRefreshThread
+                self._AutoRefreshThread = None
+                OldThread.StopAndRelease()
+                OldThread.wait(2500)
+
+    def _SyncAutoRefreshParams(self) -> None:
+        if self._AutoRefreshThread is None:
+            return
+        TargetDir: str = self._WorkPathEdit.text().strip()
+        bDeepScan, bNeedFileSize = self._ComputeEffectiveScanFlags()
+        self._AutoRefreshThread.UpdateWatchParams(
             InTargetDir=TargetDir,
-            InOptForceRescan=InOptForceRescan,
-            InOptDeepScan=bDeepScan,
-            InOptCollectFileSize=bNeedFileSize,
+            InbDeepScan=bDeepScan,
+            InbNeedFileSize=bNeedFileSize,
+            InStructIntervalMs=self._StructRefreshMs,
+            InSizeIntervalMs=self._SizeRefreshMs,
         )
 
-        # 路径无效时清空缓存并在表格中展示错误提示
-        if not bSuccess or RootNode is None:
+    @staticmethod
+    def _InheritCachedFileSizes(InOldRoot: FsItemNode, InOutNewRoot: FsItemNode) -> None:
+        """当仅刷新结构而未到文件大小统计周期时，从旧树按完整路径继承已有文件字节数防止列闪烁归零。"""
+        OldSizeMap: Dict[str, int] = {}
+
+        def _CollectOld(InNode: FsItemNode) -> None:
+            if not InNode.bIsDir:
+                OldSizeMap[InNode.FullPath] = InNode.FileSizeBytes
+            else:
+                for Sub in InNode.Children:
+                    _CollectOld(Sub)
+
+        def _ApplyNew(InNode: FsItemNode) -> None:
+            if not InNode.bIsDir:
+                InNode.FileSizeBytes = OldSizeMap.get(InNode.FullPath, 0)
+            else:
+                for Sub in InNode.Children:
+                    _ApplyNew(Sub)
+
+        _CollectOld(InOldRoot)
+        _ApplyNew(InOutNewRoot)
+        FsTreeOperations.AggregateNodeMetrics(InOutNewRoot)
+
+    def _OnAutoRefreshReady(
+        self,
+        InScannedDir: str,
+        InRootNode: Optional[FsItemNode],
+        InbDeepScan: bool,
+        InbCollectedFileSize: bool,
+    ) -> None:
+        """接收即时刷新后台线程产出的最新目录树并在主界面线程执行增量渲染。"""
+        if not self._AutoRefreshCheck.isChecked() or not self._bTabActive or InRootNode is None:
+            return
+        CurrentDir: str = self._WorkPathEdit.text().strip()
+        if not CurrentDir or os.path.normcase(os.path.normpath(os.path.abspath(CurrentDir))) != os.path.normcase(
+            os.path.normpath(os.path.abspath(InScannedDir))
+        ):
+            return
+        if self._ActiveScanWorker is not None and self._ActiveScanWorker.isRunning():
+            return
+
+        if (
+            not InbCollectedFileSize
+            and self._FileSizeCombo.currentText() != "不统计"
+            and self._CurrentRootNode is not None
+        ):
+            self._InheritCachedFileSizes(self._CurrentRootNode, InRootNode)
+
+        self._CurrentRootNode = InRootNode
+        self._bIsCurrentTreeDeepScanned = InbDeepScan
+        self._CalculatedMaxDepth = FsTreeOperations.CalculateMaxDepth(InRootNode)
+        self.UpdateTableView()
+
+    def PerformScan(
+        self,
+        InOptForceRescan: bool = False,
+        InOptPathSwitched: bool = False,
+        InOptForceDeep: bool = False,
+        InOptSetDepthToMax: bool = False,
+    ) -> None:
+        """
+        Description:
+            将物理目录扫描任务异步派发至后台 DirScanWorkerThread，避免大目录 I/O 阻塞主界面。
+            若前一次扫描尚未完成则先发取消信号，并以递增请求序号丢弃过期结果。
+        Arguments:
+            InOptForceRescan - Optionally supplies: bool，是否跳过缓存强制重扫磁盘。
+            InOptPathSwitched - Optionally supplies: bool，是否由切换工作路径触发（影响浅扫与深度重置）。
+            InOptForceDeep - Optionally supplies: bool，是否强制执行深度扫描（如点击 '>' 或 'MAX'）。
+            InOptSetDepthToMax - Optionally supplies: bool，扫描完成后是否自动将深度输入框置为最大深度。
+        Return: None
+        Environment:
+            必须在主界面线程调用；结果通过 _OnScanWorkerFinished 信号槽回到主线程渲染。
+        """
+        TargetDir: str = self._WorkPathEdit.text().strip()
+        bDeepScan, bNeedFileSize = self._ComputeEffectiveScanFlags(
+            InOptPathSwitched=InOptPathSwitched,
+            InOptForceDeep=InOptForceDeep,
+        )
+
+        # 中止前一次尚未结束的扫描线程，避免并发重复扫盘
+        if self._ActiveScanWorker is not None and self._ActiveScanWorker.isRunning():
+            self._ActiveScanWorker.RequestCancel()
+            self._ActiveScanWorker.wait(1500)
+
+        self._ScanRequestSeq += 1
+        ReqId: int = self._ScanRequestSeq
+        self._StatusLabel.setText(f"正在后台扫描目录：{TargetDir} ...")
+
+        Worker: DirScanWorkerThread = DirScanWorkerThread(
+            InScanner=self._Scanner,
+            InRequestId=ReqId,
+            InTargetDir=TargetDir,
+            InbForceRescan=InOptForceRescan,
+            InbDeepScan=bDeepScan,
+            InbCollectFileSize=bNeedFileSize,
+            InbPathSwitched=InOptPathSwitched,
+            InbSetDepthToMax=InOptSetDepthToMax,
+        )
+        Worker.ScanFinished.connect(self._OnScanWorkerFinished)
+        self._ActiveScanWorker = Worker
+        Worker.start()
+
+    def _OnScanWorkerFinished(
+        self,
+        InRequestId: int,
+        InbSuccess: bool,
+        InRootNode: Optional[FsItemNode],
+        InErrMsg: str,
+        InbDeepScan: bool,
+        InbCollectFileSize: bool,
+        InbPathSwitched: bool,
+        InbSetDepthToMax: bool,
+    ) -> None:
+        """主界面线程槽函数：仅处理最新一次扫描结果的界面渲染与状态更新。"""
+        if InRequestId != self._ScanRequestSeq:
+            return
+
+        if not InbSuccess or InRootNode is None:
             self._CurrentRootNode = None
             self._CurrentFlattenedRows = []
             self._bIsCurrentTreeDeepScanned = False
@@ -446,24 +635,28 @@ class DirTraversalTab(QWidget):
             self._TableWidget.setRowCount(1)
             self._TableWidget.setColumnCount(1)
             self._TableWidget.setHorizontalHeaderLabels(["状态"])
-            ErrItem: QTableWidgetItem = QTableWidgetItem(ErrMsg or "路径错误")
+            ErrItem: QTableWidgetItem = QTableWidgetItem(InErrMsg or "路径错误")
             ErrItem.setTextAlignment(Qt.AlignCenter)
             self._TableWidget.setItem(0, 0, ErrItem)
-            self._StatusLabel.setText(f"扫描失败：{ErrMsg}")
+            self._StatusLabel.setText(f"扫描失败：{InErrMsg}")
             return
 
-        # 更新根节点缓存与最大深度，并按需刷新展示表格
-        self._CurrentRootNode = RootNode
-        self._bIsCurrentTreeDeepScanned = bDeepScan
-        self._CalculatedMaxDepth = FsScanner.CalculateMaxDepth(RootNode)
+        self._CurrentRootNode = InRootNode
+        self._bIsCurrentTreeDeepScanned = InbDeepScan
+        self._CalculatedMaxDepth = FsTreeOperations.CalculateMaxDepth(InRootNode)
 
-        if InOptPathSwitched:
+        bNeedDeepMetrics: bool = (self._FileSizeCombo.currentText() != "不统计") or (
+            self._FileCountCombo.currentText() != "不统计"
+        )
+        if InbSetDepthToMax:
+            self._DepthEdit.setText(str(self._CalculatedMaxDepth))
+        elif InbPathSwitched:
             self._DepthEdit.setText("0" if not bNeedDeepMetrics else str(self._CalculatedMaxDepth))
         elif self._DepthEdit.text().strip().upper() == "MAX":
             self._DepthEdit.setText(str(self._CalculatedMaxDepth))
 
-        if not InOptSkipTableUpdate:
-            self.UpdateTableView()
+        self._SyncAutoRefreshParams()
+        self.UpdateTableView()
 
     def UpdateTableView(self) -> None:
         """
@@ -504,7 +697,7 @@ class DirTraversalTab(QWidget):
         StatTypeFilter: str = FileTypeOption if FileTypeOption in ("仅文件", "仅文件夹") else "ALL"
         SortKey: str = self._SortCombo.currentText()
 
-        FlattenedNodes: List[Tuple[FsItemNode, str, str]] = FsScanner.GenerateFlattenedList(
+        FlattenedNodes: List[Tuple[FsItemNode, str, str]] = FsTreeOperations.GenerateFlattenedList(
             InRootNode=self._CurrentRootNode,
             InMaxAllowedDepth=AllowedDepth,
             InOptStatType=StatTypeFilter,

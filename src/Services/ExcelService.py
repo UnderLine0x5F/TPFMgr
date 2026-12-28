@@ -3,11 +3,11 @@
 
 from datetime import datetime
 import os
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 import uuid
 
 import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from src.Core.Constants import (
     EFunctionType,
@@ -17,7 +17,15 @@ from src.Core.Constants import (
     kResultLogHeaders,
 )
 from src.Core.Exceptions import ExcelFormatError, PathValidationError
-from src.Core.Models import ExecutionLogRow, TaskItem
+from src.Core.Models import (
+    ExcelStyleConfig,
+    ExecutionLogRow,
+    NormalizeRgbHex6,
+    TaskItem,
+    kDefaultExcelFontName,
+    kDefaultExcelHeaderFillHex,
+    kDefaultExcelTextColorHex,
+)
 from src.Core.PathEnvironment import PathEnvironment
 from src.Core.PathResolver import NormalizeCellText, PathResolver, ToWinLongPath
 
@@ -29,6 +37,7 @@ kExcelSuccessFillHex: str = "E8F4E5"
 kExcelRenamedFillHex: str = "E3F2FD"
 kExcelFailedFillHex: str = "FCE4E4"
 kExcelWarnFillHex: str = "FDF3D7"
+kLogRowHeightPt: float = 13.0  # 导出运行明细日志 Excel 的统一行高（磅）
 
 
 class ExcelService:
@@ -63,7 +72,7 @@ class ExcelService:
             fill_type="solid",
         )
         HeaderFont: Font = Font(name="Microsoft YaHei", size=10, bold=True, color=kExcelHeaderFontHex)
-        HeaderAlign: Alignment = Alignment(horizontal="center", vertical="center")
+        HeaderAlign: Alignment = Alignment(horizontal="center", vertical="center", wrap_text=False)
 
         for ColIdx, HeaderText in enumerate(InHeaders, start=1):
             Cell = InWorksheet.cell(row=1, column=ColIdx, value=HeaderText)
@@ -76,46 +85,105 @@ class ExcelService:
         InWorksheet.row_dimensions[1].height = 24
         InWorksheet.freeze_panes = "A2"
 
+    @staticmethod
+    def _BuildThinBlackBorder() -> Border:
+        ThinSide = Side(style="thin", color="000000")
+        return Border(left=ThinSide, right=ThinSide, top=ThinSide, bottom=ThinSide)
+
     @classmethod
-    def GenerateTemplate(cls, InFunctionType: EFunctionType, InOptTemplateDir: str = "") -> str:
+    def GenerateTemplateBySpec(
+        cls,
+        InTemplateTypeName: str,
+        InHeaders: Sequence[str],
+        InOptTemplateDir: str = "",
+        InOptStyleConfig: Optional[ExcelStyleConfig] = None,
+    ) -> str:
         """
         Description:
-            在指定模板目录下生成带时间戳命名（{功能名}_模板_YYYYMMDD_HHMMSS.xlsx）的空白标准表头模板，
-            同秒内重复生成自动追加递增序号防覆盖，采用临时文件原子落盘。
+            按传入的模板类型名称、表头数组与样式配置生成带时间戳命名（{类型名}_模板_YYYYMMDD_HHMMSS.xlsx）
+            的标准 Excel 模板，同秒内重名自动追加序号，按样式配置设置表头色、字体字号、行高、首行框线、
+            冻结行与自动筛选，并采用同目录临时文件原子替换落盘。
         Arguments:
-            InFunctionType - Supplies: EFunctionType，目标功能类型枚举。
-            InOptTemplateDir - Optionally supplies: str，自定义模板目录；为空时回退默认 template 目录。
+            InTemplateTypeName - Supplies: str，模板类型名称（用于工作表名与文件名前缀）。
+            InHeaders - Supplies: Sequence[str]，第 1 行标准表头字段数组。
+            InOptTemplateDir - Optionally supplies: str，目标模板目录；为空时回退默认 template 目录。
+            InOptStyleConfig - Optionally supplies: Optional[ExcelStyleConfig]，Excel 样式配置。
         Return:
             str，已落盘的模板 .xlsx 文件完整路径。
         Environment:
-            要求目标目录具备写权限；生成的 Workbook 在函数返回前由本函数负责关闭释放。
+            要求目标目录具备写权限；Workbook 在函数返回前由本方法确保关闭释放。
         """
-        # 确保目录存在并生成防同秒重名的目标文件名
+        CleanTypeName: str = InTemplateTypeName.strip()
+        if not CleanTypeName:
+            raise ValueError("模板类型名称不能为空")
+        if not InHeaders:
+            raise ValueError("模板表头数组不能为空")
+
+        StyleCfg: ExcelStyleConfig = InOptStyleConfig if InOptStyleConfig is not None else ExcelStyleConfig()
         TemplateDir: str = InOptTemplateDir if InOptTemplateDir else PathEnvironment.GetTemplateDir()
-        os.makedirs(TemplateDir, exist_ok=True)
+        os.makedirs(ToWinLongPath(TemplateDir), exist_ok=True)
 
-        Headers: Tuple[str, ...] = kFunctionHeadersMap[InFunctionType]
         TimeStamp: str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        BaseFileName: str = f"{InFunctionType.value}_模板_{TimeStamp}.xlsx"
-        CandidatePath: str = os.path.join(TemplateDir, BaseFileName)
-
+        CandidatePath: str = os.path.join(TemplateDir, f"{CleanTypeName}_模板_{TimeStamp}.xlsx")
         Counter: int = 1
-        while os.path.exists(CandidatePath):
-            CandidatePath = os.path.join(
-                TemplateDir,
-                f"{InFunctionType.value}_模板_{TimeStamp}_{Counter}.xlsx",
-            )
+        while os.path.exists(ToWinLongPath(CandidatePath)):
+            CandidatePath = os.path.join(TemplateDir, f"{CleanTypeName}_模板_{TimeStamp}_{Counter}.xlsx")
             Counter += 1
 
-        # 写入表头样式并执行原子落盘
         Workbook: openpyxl.Workbook = openpyxl.Workbook()
-        Worksheet = Workbook.active
-        Worksheet.title = InFunctionType.value
-        cls._ApplyHeaderStyle(Worksheet, Headers)
+        try:
+            Worksheet = Workbook.active
+            Worksheet.title = CleanTypeName[:31]
 
-        cls._SaveWorkbookAtomically(Workbook, CandidatePath)
-        Workbook.close()
+            HeaderFillHex: str = NormalizeRgbHex6(StyleCfg.HeaderFillHex, kDefaultExcelHeaderFillHex)
+            TextColorHex: str = NormalizeRgbHex6(StyleCfg.TextColorHex, kDefaultExcelTextColorHex)
+            HeaderFill = PatternFill(start_color=HeaderFillHex, end_color=HeaderFillHex, fill_type="solid")
+            HeaderFont = Font(
+                name=StyleCfg.FontName or kDefaultExcelFontName,
+                size=StyleCfg.FontSize,
+                bold=StyleCfg.bHeaderBold,
+                color=TextColorHex,
+            )
+            HeaderAlign = Alignment(horizontal="center", vertical="center", wrap_text=False)
+            CellBorder = cls._BuildThinBlackBorder()
+
+            for ColIdx, HeaderText in enumerate(InHeaders, start=1):
+                Cell = Worksheet.cell(row=1, column=ColIdx, value=HeaderText)
+                Cell.fill = HeaderFill
+                Cell.font = HeaderFont
+                Cell.alignment = HeaderAlign
+                if StyleCfg.bAddBorders:
+                    Cell.border = CellBorder
+                ColLetter: str = openpyxl.utils.get_column_letter(ColIdx)
+                Worksheet.column_dimensions[ColLetter].width = max(24, len(HeaderText) * 3 + 8)
+
+            Worksheet.row_dimensions[1].height = StyleCfg.RowHeightPt
+            if StyleCfg.FreezePaneCell:
+                Worksheet.freeze_panes = StyleCfg.FreezePaneCell
+            if StyleCfg.bAutoFilterEnabled and StyleCfg.AutoFilterRow >= 1:
+                LastColLetter: str = openpyxl.utils.get_column_letter(len(InHeaders))
+                FilterRow: int = StyleCfg.AutoFilterRow
+                Worksheet.auto_filter.ref = f"A{FilterRow}:{LastColLetter}{FilterRow}"
+
+            cls._SaveWorkbookAtomically(Workbook, CandidatePath)
+        finally:
+            Workbook.close()
         return CandidatePath
+
+    @classmethod
+    def GenerateTemplate(
+        cls,
+        InFunctionType: EFunctionType,
+        InOptTemplateDir: str = "",
+        InOptStyleConfig: Optional[ExcelStyleConfig] = None,
+    ) -> str:
+        """为指定内置功能类型生成标准 Excel 模板。"""
+        return cls.GenerateTemplateBySpec(
+            InTemplateTypeName=InFunctionType.value,
+            InHeaders=kFunctionHeadersMap[InFunctionType],
+            InOptTemplateDir=InOptTemplateDir,
+            InOptStyleConfig=InOptStyleConfig,
+        )
 
     @classmethod
     def ParseTasksFromExcel(
@@ -325,21 +393,23 @@ class ExcelService:
         InFunctionType: EFunctionType,
         InLogRows: Sequence[ExecutionLogRow],
         InOptLogsDir: str = "",
+        InOptStyleConfig: Optional[ExcelStyleConfig] = None,
     ) -> str:
         """
         Description:
-            将批量任务执行结果按状态着色（成功绿/失败红/跳过与取消黄）并原子导出为
-            {功能名}_日志_YYYYMMDD_HHMMSS.xlsx 报告文件。
+            将批量任务执行结果按状态着色并原子导出为 {功能名}_日志_YYYYMMDD_HHMMSS.xlsx 报告文件，
+            按样式配置设置表头背景色、字体字号纯黑文本、行高、冻结行、筛选与实际数据区所有框线。
         Arguments:
             InFunctionType - Supplies: EFunctionType，本次执行的功能类型。
             InLogRows - Supplies: Sequence[ExecutionLogRow]，全部任务的执行结果明细行序列。
             InOptLogsDir - Optionally supplies: str，自定义日志输出目录；为空时回退默认 logs 目录。
+            InOptStyleConfig - Optionally supplies: Optional[ExcelStyleConfig]，Excel 样式配置。
         Return:
             str，已成功落盘的日志 .xlsx 文件完整路径。
         Environment:
             可在后台工作线程调用；要求目标日志目录具备写权限，Workbook 由本函数内部释放。
         """
-        # 构建防同秒覆盖的日志文件名
+        StyleCfg: ExcelStyleConfig = InOptStyleConfig if InOptStyleConfig is not None else ExcelStyleConfig()
         LogsDir: str = InOptLogsDir if InOptLogsDir else PathEnvironment.GetLogsDir()
         os.makedirs(LogsDir, exist_ok=True)
 
@@ -352,17 +422,33 @@ class ExcelService:
             TargetPath = os.path.join(LogsDir, f"{InFunctionType.value}_日志_{TimeStamp}_{Counter}.xlsx")
             Counter += 1
 
-        # 填充结果行、应用状态底色与固定列宽，最后原子落盘
         Workbook: openpyxl.Workbook = openpyxl.Workbook()
         Worksheet = Workbook.active
         Worksheet.title = "执行日志"
-        cls._ApplyHeaderStyle(Worksheet, kResultLogHeaders)
+
+        HeaderFillHex: str = NormalizeRgbHex6(StyleCfg.HeaderFillHex, kDefaultExcelHeaderFillHex)
+        TextColorHex: str = NormalizeRgbHex6(StyleCfg.TextColorHex, kDefaultExcelTextColorHex)
+        FontName: str = StyleCfg.FontName or kDefaultExcelFontName
+        CellBorder = cls._BuildThinBlackBorder()
+
+        HeaderFill = PatternFill(start_color=HeaderFillHex, end_color=HeaderFillHex, fill_type="solid")
+        HeaderFont = Font(name=FontName, size=StyleCfg.FontSize, bold=StyleCfg.bHeaderBold, color=TextColorHex)
+        HeaderAlign = Alignment(horizontal="center", vertical="center", wrap_text=False)
+        for ColIdx, HeaderText in enumerate(kResultLogHeaders, start=1):
+            HCell = Worksheet.cell(row=1, column=ColIdx, value=HeaderText)
+            HCell.fill = HeaderFill
+            HCell.font = HeaderFont
+            HCell.alignment = HeaderAlign
+            if StyleCfg.bAddBorders:
+                HCell.border = CellBorder
+        Worksheet.row_dimensions[1].height = StyleCfg.RowHeightPt
 
         SuccessFill = PatternFill(start_color=kExcelSuccessFillHex, end_color=kExcelSuccessFillHex, fill_type="solid")
         RenamedFill = PatternFill(start_color=kExcelRenamedFillHex, end_color=kExcelRenamedFillHex, fill_type="solid")
         FailedFill = PatternFill(start_color=kExcelFailedFillHex, end_color=kExcelFailedFillHex, fill_type="solid")
         WarnFill = PatternFill(start_color=kExcelWarnFillHex, end_color=kExcelWarnFillHex, fill_type="solid")
-        BodyFont = Font(name="Microsoft YaHei", size=10)
+        BodyFont = Font(name=FontName, size=StyleCfg.FontSize, color=TextColorHex)
+        BodyAlign = Alignment(vertical="center", wrap_text=False)
 
         for RowIdx, RowData in enumerate(InLogRows, start=2):
             Values = (
@@ -392,8 +478,19 @@ class ExcelService:
             for ColIdx, CellVal in enumerate(Values, start=1):
                 Cell = Worksheet.cell(row=RowIdx, column=ColIdx, value=CellVal)
                 Cell.font = BodyFont
+                Cell.alignment = BodyAlign
                 if StatusFill is not None:
                     Cell.fill = StatusFill
+                if StyleCfg.bAddBorders:
+                    Cell.border = CellBorder
+            Worksheet.row_dimensions[RowIdx].height = StyleCfg.RowHeightPt
+
+        if StyleCfg.FreezePaneCell:
+            Worksheet.freeze_panes = StyleCfg.FreezePaneCell
+        if StyleCfg.bAutoFilterEnabled and StyleCfg.AutoFilterRow >= 1:
+            LastColLetter: str = openpyxl.utils.get_column_letter(len(kResultLogHeaders))
+            LastDataRow: int = max(StyleCfg.AutoFilterRow, len(InLogRows) + 1)
+            Worksheet.auto_filter.ref = f"A{StyleCfg.AutoFilterRow}:{LastColLetter}{LastDataRow}"
 
         # 自动调整关键路径列宽度
         ColumnWidths = {

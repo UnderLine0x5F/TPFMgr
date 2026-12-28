@@ -11,10 +11,11 @@ import uuid
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from src.Core.ConflictResolver import ConflictDecision, ResolveOutputConflict
 from src.Core.Constants import EConflictPolicy, EFunctionType, ELogLevel, ETableReviewStatus, ETaskStatus
 from src.Core.Exceptions import TaskCancelledError
 from src.Core.Models import ExecutionLogRow, LogRecordEntry, TaskProgressSnapshot
-from src.Core.PathResolver import FormatPathForLog, PathResolver, ToWinLongPath
+from src.Core.PathResolver import FormatPathForLog, ToWinLongPath
 from src.Core.TableMergeModels import (
     CellSnapshot,
     CellStyleInfo,
@@ -22,7 +23,7 @@ from src.Core.TableMergeModels import (
     TableMergeProject,
     TableSheetSnapshot,
 )
-from src.Services.TableMergeSnapshotService import _StyleObjectCache
+from src.Services.ExcelStyleCache import ExcelStyleCache
 from src.Services.TableRecognizer import CleanAndDeduplicateHeaders
 
 
@@ -158,39 +159,37 @@ class TableMergeEngine:
                     )
                 continue
 
-            # 处理输出文件冲突策略（覆盖 / 重命名 / 跳过）
-            FinalTarget: str = PlannedTarget
-            bWasRenamed: bool = False
-            if os.path.exists(ToWinLongPath(PlannedTarget)):
-                if InConflictPolicy == EConflictPolicy.Skip:
-                    for Sheet in GroupSheets:
-                        ProcessedSheets += 1
-                        ResultRows.append(
-                            ExecutionLogRow(
-                                TimestampText=_NowText(),
-                                TaskId=Sheet.MergeOrder,
-                                SourceExcelPath=InOutProject.SnapshotPath,
-                                ExcelRowNumber=Sheet.SourceExcelRow,
-                                FunctionType=EFunctionType.TableMerge.value,
-                                SourcePath=self._FmtLogPath(f"{Sheet.SourceFilePath} [{Sheet.SourceSheetName}]"),
-                                TargetPath=self._FmtLogPath(PlannedTarget),
-                                ActualPath="",
-                                Status=ETaskStatus.Skipped.value,
-                                DetailMessage=f"目标文件已存在，按策略跳过：{self._FmtLogPath(PlannedTarget)}",
-                                ElapsedSeconds=0.0,
-                                ExtraNote="；".join(Sheet.ExtraNotes),
-                            )
+            # 统一处理输出文件冲突策略（覆盖 / 重命名 / 跳过）
+            Decision: ConflictDecision = ResolveOutputConflict(
+                InTargetPath=PlannedTarget,
+                InSourceName=FirstSourceName,
+                InbIsDirectory=False,
+                InConflictPolicy=InConflictPolicy,
+                InExistsChecker=lambda InP: os.path.exists(ToWinLongPath(InP)),
+            )
+            if Decision.bShouldSkip:
+                for Sheet in GroupSheets:
+                    ProcessedSheets += 1
+                    ResultRows.append(
+                        ExecutionLogRow(
+                            TimestampText=_NowText(),
+                            TaskId=Sheet.MergeOrder,
+                            SourceExcelPath=InOutProject.SnapshotPath,
+                            ExcelRowNumber=Sheet.SourceExcelRow,
+                            FunctionType=EFunctionType.TableMerge.value,
+                            SourcePath=self._FmtLogPath(f"{Sheet.SourceFilePath} [{Sheet.SourceSheetName}]"),
+                            TargetPath=self._FmtLogPath(PlannedTarget),
+                            ActualPath="",
+                            Status=ETaskStatus.Skipped.value,
+                            DetailMessage=f"{Decision.DetailTag}：{self._FmtLogPath(PlannedTarget)}",
+                            ElapsedSeconds=0.0,
+                            ExtraNote="；".join(Sheet.ExtraNotes),
                         )
-                    self._EmitLog(ELogLevel.Warn, f"目标合并文件已存在，整组跳过：{self._FmtLogPath(PlannedTarget)}")
-                    continue
-                if InConflictPolicy == EConflictPolicy.Rename:
-                    FinalTarget = PathResolver.BuildConflictRenamedPath(
-                        InTargetPath=PlannedTarget,
-                        InSourceName=FirstSourceName,
-                        InbIsDirectory=False,
-                        InExistsChecker=lambda InP: os.path.exists(ToWinLongPath(InP)),
                     )
-                    bWasRenamed = True
+                self._EmitLog(ELogLevel.Warn, f"目标合并文件已存在，整组跳过：{self._FmtLogPath(PlannedTarget)}")
+                continue
+            FinalTarget: str = Decision.FinalPath
+            bWasRenamed: bool = Decision.bWasRenamed
 
             # 组装全局有序表头与每张表的映射数据行
             SourcePrefixCols: List[str] = []
@@ -260,7 +259,7 @@ class TableMergeEngine:
             # 写入输出工作簿并原子落盘
             TempPath: str = ""
             OutWb: Optional[openpyxl.Workbook] = None
-            StyleCache: _StyleObjectCache = _StyleObjectCache()
+            StyleCache: ExcelStyleCache = ExcelStyleCache()
             SheetExtraNotesMap: Dict[str, List[str]] = {}
 
             try:

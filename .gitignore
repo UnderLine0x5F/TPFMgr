@@ -14,6 +14,7 @@ logs/
 template/
 merge_reviews/
 setting.json
+config_path.json
 pathmgr/
 dist/
 build/
@@ -25,6 +26,9 @@ packup.bat
 local_notes/
 history_*.md
 private_params.md
+packup*.bat
+run.bat
+tests/
 
 # 常见临时与系统残留文件
 *.tmp

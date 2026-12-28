@@ -67,3 +67,42 @@ class ExecutionLogRow:
     DetailMessage: str
     ElapsedSeconds: float
     ExtraNote: str = ""
+
+
+kDefaultExcelHeaderFillHex: str = "#AABEFF"
+kDefaultExcelTextColorHex: str = "#000000"
+kDefaultExcelFontName: str = "微软雅黑"
+kDefaultExcelFontSize: int = 9
+kDefaultExcelRowHeightPt: float = 13.0
+kDefaultExcelFreezeToRow: int = 2
+kDefaultExcelAutoFilterRow: int = 1
+
+
+def NormalizeRgbHex6(InColorText: str, InFallbackHex: str) -> str:
+    """将 '#AABEFF' 或 'FFAABEFF' 规范化为 6 位大写 RGB Hex（不含 #）。"""
+    Clean: str = str(InColorText or "").strip().lstrip("#").upper()
+    if len(Clean) == 8:
+        Clean = Clean[2:]
+    if len(Clean) == 6 and all(Ch in "0123456789ABCDEF" for Ch in Clean):
+        return Clean
+    return InFallbackHex.lstrip("#").upper()
+
+
+@dataclass(frozen=True)
+class ExcelStyleConfig:
+    """模板与运行明细日志共用的 Excel 外观与交互样式配置。"""
+
+    FreezeToRow: int = kDefaultExcelFreezeToRow
+    bAddBorders: bool = True
+    HeaderFillHex: str = kDefaultExcelHeaderFillHex
+    bHeaderBold: bool = True
+    FontName: str = kDefaultExcelFontName
+    FontSize: int = kDefaultExcelFontSize
+    RowHeightPt: float = kDefaultExcelRowHeightPt
+    TextColorHex: str = kDefaultExcelTextColorHex
+    bAutoFilterEnabled: bool = True
+    AutoFilterRow: int = kDefaultExcelAutoFilterRow
+
+    @property
+    def FreezePaneCell(self) -> str:
+        return f"A{self.FreezeToRow + 1}" if self.FreezeToRow > 0 else ""

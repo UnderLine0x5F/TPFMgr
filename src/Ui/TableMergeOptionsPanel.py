@@ -4,7 +4,6 @@
 from typing import Optional
 
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -20,21 +19,11 @@ from PyQt5.QtWidgets import (
 
 from src.Core.Constants import EConflictPolicy
 from src.Core.TableMergeModels import TableMergeConfig
+from src.Ui.NoWheelWidgets import NoWheelSpinBox
 
 
 kSubOptionIndentPx: int = 24  # 子级隶属勾选项的左侧视觉缩进像素
 kOptionsScrollMaxHeightPx: int = 175  # 参数配置滚动区域最大高度，避免小窗口挤压任务列表
-
-
-class _NoWheelSpinBox(QSpinBox):
-    """禁用鼠标滚轮误改数值的 SpinBox，并将滚轮事件透传给外层滚动区域。"""
-
-    def __init__(self, InOptParent: Optional[QWidget] = None) -> None:
-        super().__init__(InOptParent)
-        self.setFocusPolicy(Qt.StrongFocus)
-
-    def wheelEvent(self, InEvent: QWheelEvent) -> None:
-        InEvent.ignore()
 
 
 class TableMergeOptionsPanel(QFrame):
@@ -92,7 +81,7 @@ class TableMergeOptionsPanel(QFrame):
         self._DetectHeaderCheck: QCheckBox = QCheckBox("识别表头", self._ContentWidget)
         self._DetectHeaderCheck.setChecked(True)
         self._DetectHeaderCheck.setFixedWidth(110)
-        self._HeaderScanRowsSpin: QSpinBox = _NoWheelSpinBox(self._ContentWidget)
+        self._HeaderScanRowsSpin: QSpinBox = NoWheelSpinBox(self._ContentWidget)
         self._HeaderScanRowsSpin.setRange(1, 100)
         self._HeaderScanRowsSpin.setValue(8)
         self._HeaderScanRowsSpin.setFixedWidth(56)
@@ -114,7 +103,7 @@ class TableMergeOptionsPanel(QFrame):
         self._HeaderMaxColsCheck.setFixedWidth(155)
         self._HeaderDensityCheck: QCheckBox = QCheckBox("密度判断：允许内部空", self._ContentWidget)
         self._HeaderDensityCheck.setChecked(False)
-        self._HeaderInnerBlanksSpin: QSpinBox = _NoWheelSpinBox(self._ContentWidget)
+        self._HeaderInnerBlanksSpin: QSpinBox = NoWheelSpinBox(self._ContentWidget)
         self._HeaderInnerBlanksSpin.setRange(0, 50)
         self._HeaderInnerBlanksSpin.setValue(0)
         self._HeaderInnerBlanksSpin.setFixedWidth(52)
@@ -147,7 +136,7 @@ class TableMergeOptionsPanel(QFrame):
         self._DetectFooterCheck: QCheckBox = QCheckBox("识别表尾杂项", self._ContentWidget)
         self._DetectFooterCheck.setChecked(True)
         self._DetectFooterCheck.setFixedWidth(110)
-        self._FooterScanRowsSpin: QSpinBox = _NoWheelSpinBox(self._ContentWidget)
+        self._FooterScanRowsSpin: QSpinBox = NoWheelSpinBox(self._ContentWidget)
         self._FooterScanRowsSpin.setRange(1, 100)
         self._FooterScanRowsSpin.setValue(5)
         self._FooterScanRowsSpin.setFixedWidth(56)
@@ -166,7 +155,7 @@ class TableMergeOptionsPanel(QFrame):
         self._FooterMergedCheck.setFixedWidth(175)
         self._FooterMinColsCheck: QCheckBox = QCheckBox("最大列数不满", self._ContentWidget)
         self._FooterMinColsCheck.setChecked(True)
-        self._FooterMinColsSpin: QSpinBox = _NoWheelSpinBox(self._ContentWidget)
+        self._FooterMinColsSpin: QSpinBox = NoWheelSpinBox(self._ContentWidget)
         self._FooterMinColsSpin.setRange(0, 200)
         self._FooterMinColsSpin.setValue(8)
         self._FooterMinColsSpin.setFixedWidth(56)

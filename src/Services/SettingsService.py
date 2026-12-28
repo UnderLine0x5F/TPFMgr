@@ -20,6 +20,17 @@ from src.Core.Constants import (
     kTemplateDirName,
     kUiMaxLogLines,
 )
+from src.Core.Models import (
+    ExcelStyleConfig,
+    NormalizeRgbHex6,
+    kDefaultExcelAutoFilterRow,
+    kDefaultExcelFontName,
+    kDefaultExcelFontSize,
+    kDefaultExcelFreezeToRow,
+    kDefaultExcelHeaderFillHex,
+    kDefaultExcelRowHeightPt,
+    kDefaultExcelTextColorHex,
+)
 from src.Core.PathEnvironment import PathEnvironment
 from src.Core.TableMergeModels import TableMergeConfig
 
@@ -43,6 +54,21 @@ kMaxTableColumnWidthPx: int = 2400
 kDefaultAutoSaveReviewMin: int = 3
 kMinAutoSaveReviewMin: int = 1
 kMaxAutoSaveReviewMin: int = 60
+kDefaultDirStructRefreshMs: int = 3000
+kMinDirStructRefreshMs: int = 200
+kMaxDirStructRefreshMs: int = 600000
+kDefaultDirSizeRefreshMs: int = 10000
+kMinDirSizeRefreshMs: int = 500
+kMaxDirSizeRefreshMs: int = 3600000
+kMinExcelFreezeToRow: int = 0
+kMaxExcelFreezeToRow: int = 20
+kMinExcelFontSize: int = 6
+kMaxExcelFontSize: int = 36
+kMinExcelRowHeightPt: float = 8.0
+kMaxExcelRowHeightPt: float = 100.0
+kMinExcelAutoFilterRow: int = 1
+kMaxExcelAutoFilterRow: int = 50
+kConfigBootstrapFileName: str = "config_path.json"
 
 
 @dataclass
@@ -64,9 +90,36 @@ class AppSettings:
     bShowLongPathPrefixInLog: bool = False
     bAutoSaveReviewSnapshot: bool = True
     AutoSaveReviewIntervalMin: int = kDefaultAutoSaveReviewMin
+    DirStructRefreshIntervalMs: int = kDefaultDirStructRefreshMs
+    DirSizeRefreshIntervalMs: int = kDefaultDirSizeRefreshMs
+    ExcelFreezeToRow: int = kDefaultExcelFreezeToRow
+    bExcelAddBorders: bool = True
+    ExcelHeaderFillHex: str = kDefaultExcelHeaderFillHex
+    bExcelHeaderBold: bool = True
+    ExcelFontName: str = kDefaultExcelFontName
+    ExcelFontSize: int = kDefaultExcelFontSize
+    ExcelRowHeightPt: float = kDefaultExcelRowHeightPt
+    ExcelTextColorHex: str = kDefaultExcelTextColorHex
+    bExcelAutoFilterEnabled: bool = True
+    ExcelAutoFilterRow: int = kDefaultExcelAutoFilterRow
     TableMergeRuleConfig: Dict[str, Any] = field(
         default_factory=lambda: TableMergeConfig().ToDict()
     )
+
+    def BuildExcelStyleConfig(self) -> ExcelStyleConfig:
+        """构造供模板生成与运行日志导出共享的不可变 ExcelStyleConfig。"""
+        return ExcelStyleConfig(
+            FreezeToRow=self.ExcelFreezeToRow,
+            bAddBorders=self.bExcelAddBorders,
+            HeaderFillHex=self.ExcelHeaderFillHex,
+            bHeaderBold=self.bExcelHeaderBold,
+            FontName=self.ExcelFontName,
+            FontSize=self.ExcelFontSize,
+            RowHeightPt=self.ExcelRowHeightPt,
+            TextColorHex=self.ExcelTextColorHex,
+            bAutoFilterEnabled=self.bExcelAutoFilterEnabled,
+            AutoFilterRow=self.ExcelAutoFilterRow,
+        )
 
     @property
     def CopyChunkSizeBytes(self) -> int:
@@ -190,12 +243,110 @@ def _SanitizeTableMergeRuleConfig(InRawValue: Any) -> Dict[str, Any]:
 
 
 class SettingsService:
-    """负责加载、校验、重置并原子保存 setting.json。"""
+    """负责加载、校验、重置、自定义路径引导并原子保存 setting.json。"""
 
     @staticmethod
-    def GetSettingsFilePath(InOptBaseDir: str = "") -> str:
+    def GetBootstrapFilePath(InOptBaseDir: str = "") -> str:
+        BaseDir: str = InOptBaseDir if InOptBaseDir else PathEnvironment.GetAppBaseDir()
+        return os.path.join(BaseDir, kConfigBootstrapFileName)
+
+    @staticmethod
+    def GetDefaultSettingsFilePath(InOptBaseDir: str = "") -> str:
         BaseDir: str = InOptBaseDir if InOptBaseDir else PathEnvironment.GetAppBaseDir()
         return os.path.join(BaseDir, kSettingsFileName)
+
+    @classmethod
+    def GetSettingsFilePath(cls, InOptBaseDir: str = "") -> str:
+        """
+        Description:
+            解析当前生效的配置文件路径。优先读取程序根目录下的轻量引导文件 config_path.json；
+            若引导文件不存在、损坏或未指定自定义路径，则回退默认 setting.json 路径。
+        Arguments:
+            InOptBaseDir - Optionally supplies: str，程序根目录基准；为空时取真实程序根目录。
+        Return:
+            str，当前生效的配置文件绝对路径。
+        Environment: None
+        """
+        DefaultPath: str = cls.GetDefaultSettingsFilePath(InOptBaseDir)
+        BootstrapPath: str = cls.GetBootstrapFilePath(InOptBaseDir)
+        if not os.path.isfile(BootstrapPath):
+            return DefaultPath
+        try:
+            with open(BootstrapPath, "r", encoding="utf-8") as FileHandle:
+                Data: Any = json.load(FileHandle)
+            if isinstance(Data, dict):
+                CustomPath: str = str(Data.get("SettingsFilePath", "")).strip()
+                if CustomPath:
+                    return os.path.normpath(os.path.abspath(CustomPath))
+        except Exception:
+            pass
+        return DefaultPath
+
+    @classmethod
+    def _WriteBootstrapPointer(cls, InTargetSettingsPath: str, InOptBaseDir: str = "") -> None:
+        """原子更新或清理 config_path.json 引导指针（恢复默认路径时自动移除引导文件）。"""
+        BootstrapPath: str = cls.GetBootstrapFilePath(InOptBaseDir)
+        DefaultPath: str = os.path.normcase(os.path.normpath(os.path.abspath(cls.GetDefaultSettingsFilePath(InOptBaseDir))))
+        NormTarget: str = os.path.normpath(os.path.abspath(InTargetSettingsPath))
+
+        if os.path.normcase(NormTarget) == DefaultPath:
+            if os.path.isfile(BootstrapPath):
+                try:
+                    os.remove(BootstrapPath)
+                except OSError:
+                    pass
+            return
+
+        ParentDir: str = os.path.dirname(os.path.abspath(BootstrapPath))
+        os.makedirs(ParentDir, exist_ok=True)
+        TempPath: str = os.path.join(ParentDir, f".__tmp_{uuid.uuid4().hex}_{kConfigBootstrapFileName}")
+        try:
+            with open(TempPath, "w", encoding="utf-8") as FileHandle:
+                json.dump({"SettingsFilePath": NormTarget}, FileHandle, ensure_ascii=False, indent=2)
+            os.replace(TempPath, BootstrapPath)
+        except Exception:
+            if os.path.exists(TempPath):
+                try:
+                    os.remove(TempPath)
+                except OSError:
+                    pass
+            raise
+
+    @classmethod
+    def SetCustomSettingsFilePath(
+        cls,
+        InNewPath: str,
+        InCurrentSettings: AppSettings,
+        InOptBaseDir: str = "",
+    ) -> Tuple[AppSettings, str, bool]:
+        """
+        Description:
+            切换配置文件（setting.json）的持久化路径并写入引导文件 config_path.json。
+            若目标路径已存在配置文件则优先加载该配置；否则将当前配置迁移写入至新路径。
+        Arguments:
+            InNewPath - Supplies: str，新配置文件完整路径（若传入已存在目录则自动拼接 setting.json）。
+            InCurrentSettings - Supplies: AppSettings，当前内存配置对象（用于新路径无文件时迁移）。
+            InOptBaseDir - Optionally supplies: str，程序根目录基准；为空时取真实程序根目录。
+        Return:
+            Tuple[AppSettings, str, bool]，(切换后生效配置, 告警信息或空串, 是否加载了目标处已有配置)。
+        Environment:
+            要求引导目录与新目标配置目录具备写权限。
+        """
+        CleanPath: str = InNewPath.strip()
+        if not CleanPath:
+            TargetPath: str = cls.GetDefaultSettingsFilePath(InOptBaseDir)
+        elif os.path.isdir(CleanPath) or CleanPath.endswith(("\\", "/")):
+            TargetPath = os.path.normpath(os.path.join(CleanPath, kSettingsFileName))
+        else:
+            TargetPath = os.path.normpath(os.path.abspath(CleanPath))
+
+        cls._WriteBootstrapPointer(TargetPath, InOptBaseDir)
+        if os.path.isfile(TargetPath):
+            Loaded, WarningMsg = cls.LoadSettings(InOptBaseDir)
+            return Loaded, WarningMsg, True
+
+        cls.SaveSettings(InCurrentSettings, InOptBaseDir)
+        return InCurrentSettings, "", False
 
     @staticmethod
     def CreateDefaultSettings(InOptBaseDir: str = "") -> AppSettings:
@@ -300,6 +451,59 @@ class SettingsService:
                 Defaults.AutoSaveReviewIntervalMin,
                 kMinAutoSaveReviewMin,
                 kMaxAutoSaveReviewMin,
+            ),
+            DirStructRefreshIntervalMs=_ClampInt(
+                RawData.get("DirStructRefreshIntervalMs"),
+                Defaults.DirStructRefreshIntervalMs,
+                kMinDirStructRefreshMs,
+                kMaxDirStructRefreshMs,
+            ),
+            DirSizeRefreshIntervalMs=_ClampInt(
+                RawData.get("DirSizeRefreshIntervalMs"),
+                Defaults.DirSizeRefreshIntervalMs,
+                kMinDirSizeRefreshMs,
+                kMaxDirSizeRefreshMs,
+            ),
+            ExcelFreezeToRow=_ClampInt(
+                RawData.get("ExcelFreezeToRow"),
+                Defaults.ExcelFreezeToRow,
+                kMinExcelFreezeToRow,
+                kMaxExcelFreezeToRow,
+            ),
+            bExcelAddBorders=bool(RawData.get("bExcelAddBorders", Defaults.bExcelAddBorders)),
+            ExcelHeaderFillHex="#"
+            + NormalizeRgbHex6(
+                str(RawData.get("ExcelHeaderFillHex", Defaults.ExcelHeaderFillHex)),
+                Defaults.ExcelHeaderFillHex,
+            ),
+            bExcelHeaderBold=bool(RawData.get("bExcelHeaderBold", Defaults.bExcelHeaderBold)),
+            ExcelFontName=str(RawData.get("ExcelFontName", Defaults.ExcelFontName) or "").strip()
+            or Defaults.ExcelFontName,
+            ExcelFontSize=_ClampInt(
+                RawData.get("ExcelFontSize"),
+                Defaults.ExcelFontSize,
+                kMinExcelFontSize,
+                kMaxExcelFontSize,
+            ),
+            ExcelRowHeightPt=_ClampFloat(
+                RawData.get("ExcelRowHeightPt"),
+                Defaults.ExcelRowHeightPt,
+                kMinExcelRowHeightPt,
+                kMaxExcelRowHeightPt,
+            ),
+            ExcelTextColorHex="#"
+            + NormalizeRgbHex6(
+                str(RawData.get("ExcelTextColorHex", Defaults.ExcelTextColorHex)),
+                Defaults.ExcelTextColorHex,
+            ),
+            bExcelAutoFilterEnabled=bool(
+                RawData.get("bExcelAutoFilterEnabled", Defaults.bExcelAutoFilterEnabled)
+            ),
+            ExcelAutoFilterRow=_ClampInt(
+                RawData.get("ExcelAutoFilterRow"),
+                Defaults.ExcelAutoFilterRow,
+                kMinExcelAutoFilterRow,
+                kMaxExcelAutoFilterRow,
             ),
             TableMergeRuleConfig=_SanitizeTableMergeRuleConfig(
                 RawData.get("TableMergeRuleConfig")
